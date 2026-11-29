@@ -14,6 +14,7 @@ import urllib.request
 
 from google.genai import types
 
+import platform_layer as pal
 from secrets_infisical import get_secret
 
 PROVIDER: list[dict] = []   # provider con chiave presente: {"nome","base_url","modello","key"}
@@ -24,15 +25,20 @@ class ProviderEsaurito(RuntimeError):
 
 
 def carica_provider(cfg: dict) -> list[str]:
-    """Legge da Infisical le chiavi dei provider configurati; quelli senza chiave vengono saltati."""
+    """Legge da OS Keyring o Infisical le chiavi dei provider configurati; quelli senza chiave vengono saltati."""
     PROVIDER.clear()
+    vault = pal.SecretVaultAdapter(cfg)
     for p in cfg.get("provider", []):
         try:
             if p.get("locale"):      # modello sul tuo PC (Ollama): nessuna chiave; si usa solo se il server risponde
                 urllib.request.urlopen(p["base_url"].rstrip("/").removesuffix("/v1") + "/api/tags", timeout=2).read()
                 PROVIDER.append({**p, "key": "locale"})
             else:
-                PROVIDER.append({**p, "key": get_secret(p["segreto"], cfg)})
+                key = vault.get(p["segreto"], cfg)
+                if not key:
+                    key = get_secret(p["segreto"], cfg)
+                if key:
+                    PROVIDER.append({**p, "key": key})
         except Exception:
             pass
     return [f"{p['nome']}:{p['modello']}" for p in PROVIDER]
