@@ -195,10 +195,14 @@ def esegui_obiettivo(ctx, sessione: Sessione, obiettivo: str, model=None, max_st
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
     )
     # Catena: modello principale -> modello di riserva -> altri provider con chiave (vedi llm.py)
-    catena = [("gemini", model)]
-    if cfg.get("fallback_model") and cfg["fallback_model"] != model:
-        catena.append(("gemini", cfg["fallback_model"]))
+    catena = []
+    if ctx.client is not None:
+        catena.append(("gemini", model))
+        if cfg.get("fallback_model") and cfg["fallback_model"] != model:
+            catena.append(("gemini", cfg["fallback_model"]))
     catena += [("prov", p) for p in llm.PROVIDER]
+    if not catena:
+        raise QuotaGiornalieraFinita("Nessun provider configurato (aggiungi una chiave Gemini o avvia Ollama dal Setup Wizard).")
     nome_backend = lambda t, x: x if t == "gemini" else f"{x['nome']}:{x['modello']}"
     idx = next((i for i, (t, x) in enumerate(catena) if not USO.e_esaurito(nome_backend(t, x))), 0)  # salta i gia' esauriti oggi
     sistema = SYSTEM + (SCHERMO_RIGIDO if liv0 == "rigida" else "") + (" " + ruolo if ruolo else "") + f" Data di oggi: {datetime.now():%Y-%m-%d}."

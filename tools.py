@@ -20,6 +20,7 @@ import base64
 import html as html_lib
 import json
 import mcp_client
+import platform_layer as pal
 import signal
 import subprocess
 import shutil
@@ -279,10 +280,7 @@ def run_shell(ctx, command: str) -> str:
     try:
         out, err = proc.communicate(timeout=ctx.cfg["shell_timeout_s"])
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)        # uccide anche i processi figli
-        except ProcessLookupError:
-            pass
+        pal.terminate_process_tree(proc)
         proc.communicate()
         return f"Timeout dopo {ctx.cfg['shell_timeout_s']}s (comando terminato)"
     return _cut(ctx, f"exit={proc.returncode}\n--- stdout\n{out}\n--- stderr\n{err}")
@@ -553,6 +551,14 @@ def _cattura(ctx):
     from PIL import Image
     SCREEN_DIR.mkdir(parents=True, exist_ok=True)
     nome = f"scr-{datetime.now():%Y%m%d-%H%M%S}.jpg"
+    if pal.os_family() != "linux":
+        ok, err, dims = pal.capture_screen_file(SCREEN_DIR / nome)
+        if not ok:
+            return err
+        _MONITOR.update(x=0, y=0)
+        ctx.immagini.append((SCREEN_DIR / nome).read_bytes())
+        ctx.log(f"[{ctx.nome}] screenshot: {nome}")
+        return nome, dims[0], dims[1]
     png = SCREEN_DIR / (nome + ".png")
     env = _env_gui()
     r = subprocess.run(["gnome-screenshot", "-f", str(png)], env=env, capture_output=True, text=True, timeout=30)
@@ -613,6 +619,8 @@ def _leggi(p, default=""):
 
 def stato_pc(ctx) -> str:
     """Riepilogo del PC: uptime, carico, memoria, dischi, processi piu' pesanti, batteria, temperatura, GPU."""
+    if pal.os_family() != "linux":
+        return _cut(ctx, pal.format_telemetry_text())
     def cmd(*a):
         try:
             return subprocess.run(a, capture_output=True, text=True, timeout=10, env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LANG": "C.UTF-8"}).stdout.strip()
@@ -633,8 +641,18 @@ def stato_pc(ctx) -> str:
 
 
 def apri(ctx, destinazione: str) -> str:
-    """Apre un URL http(s) nel browser predefinito oppure avvia un'app (nome del file .desktop, es. brave-browser)."""
+    """Apre un URL http(s) nel browser predefinito oppure avvia un'app (nome del file .desktop o app di sistema)."""
     d = destinazione.strip()
+    if pal.os_family() != "linux":
+        is_url = bool(re.match(r"^https?://\S+$", d))
+        is_app = bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]{1,60}", d))
+        if not is_url and not is_app:
+            return "Destinazione non valida: serve un URL http(s) oppure il nome di un'app."
+        descr = f"APRIRE nel browser: {d}" if is_url else f"AVVIARE l'applicazione '{d}'"
+        if not serve_conferma(ctx, "apri", descr):
+            return RIFIUTATO
+        ok, msg = pal.launch_target(d)
+        return msg if ok else f"Errore: {msg}"
     if re.match(r"^https?://\S+$", d):
         cmd, descr = ["xdg-open", d], f"APRIRE nel browser: {d}"
     elif re.fullmatch(r"[a-z0-9][a-z0-9._-]{1,60}", d):

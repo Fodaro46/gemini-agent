@@ -13,3 +13,8 @@ uso.json
 .infisical.yaml
 evals/*.json
 *.tmp
+# Cross-platform UI & Tauri build artifacts
+ui/node_modules/
+ui/dist/
+src-tauri/target/
+src-tauri/gen/

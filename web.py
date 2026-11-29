@@ -22,13 +22,15 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from flask import Flask, Response, jsonify, make_response, request
+from flask import Flask, Response, jsonify, make_response, request, send_from_directory
 
 import tools
-from agent import Fermato, QuotaGiornalieraFinita, Sessione, esegui_obiettivo
+from agent import Fermato, QuotaGiornalieraFinita, RateLimiter, Sessione, esegui_obiettivo
 import allegati
 import audit
+import harness_api
 import llm
+import platform_layer as pal
 import voce
 from main import BASE, prepara
 from usage import USO
@@ -44,9 +46,13 @@ FILE_CHIAVE = audit.DATI / "cookie.key"
 def chiave_cookie() -> bytes:
     """Chiave casuale (permessi 600), distinta dal token: un cookie intercettato non permette di indovinare il token."""
     audit.DATI.mkdir(parents=True, exist_ok=True)
+    FILE_CHIAVE.parent.mkdir(parents=True, exist_ok=True)
     if not FILE_CHIAVE.exists():
         FILE_CHIAVE.write_bytes(secrets.token_bytes(32))
-        FILE_CHIAVE.chmod(0o600)
+        try:
+            FILE_CHIAVE.chmod(0o600)
+        except OSError:
+            pass
     return FILE_CHIAVE.read_bytes()
 
 
@@ -98,12 +104,40 @@ def crea_app(cfg, ws, chiave, client, limiter, token):
     app.config["MAX_CONTENT_LENGTH"] = max(voce.MAX_BYTE, allegati.MAX_FILE) + 1024
     allegati.pulisci()
     timeout_conferma = cfg.get("confirm_timeout_s", 600)
+    runtime = {"cfg": cfg, "ws": ws, "chiave": chiave or "", "client": client, "has_gemini_key": bool(chiave)}
+
+    v2_state: dict = {
+        "base_dir": BASE,
+        "cfg": runtime["cfg"],
+        "ws": runtime["ws"],
+        "has_gemini_key": runtime["has_gemini_key"],
+    }
+
+    def reload_runtime(new_cfg, new_ws):
+        runtime["cfg"] = new_cfg
+        runtime["ws"] = new_ws
+        v2_state["cfg"] = new_cfg
+        v2_state["ws"] = new_ws
+        vault = pal.SecretVaultAdapter(new_cfg)
+        gem_name = (new_cfg.get("infisical") or {}).get("gemini_secret", "GEMINI_API_KEY")
+        gem_key = vault.get(gem_name, new_cfg)
+        if gem_key:
+            from google import genai
+            runtime["chiave"] = gem_key
+            runtime["client"] = genai.Client(api_key=gem_key)
+            runtime["has_gemini_key"] = True
+            v2_state["has_gemini_key"] = True
+        brave_name = new_cfg.get("brave_secret", "BRAVE_API_KEY")
+        brave_val = vault.get(brave_name, new_cfg)
+        if brave_val:
+            tools._BRAVE_KEY = brave_val
+        llm.carica_provider(new_cfg)
 
     def cartella_ws(nome):
         """Solo cartelle elencate in config.json ('cartelle': nome -> percorso): il browser non puo' indicare percorsi liberi."""
         if not nome:
-            return ws
-        p = cfg.get("cartelle", {}).get(nome)
+            return runtime["ws"]
+        p = runtime["cfg"].get("cartelle", {}).get(nome)
         return Path(p).expanduser().resolve() if p and Path(p).expanduser().is_dir() else None
 
     def conferma_web(run: Run, testo: str) -> bool:
@@ -190,7 +224,12 @@ def crea_app(cfg, ws, chiave, client, limiter, token):
         r.headers["Cache-Control"] = "no-store"
         r.headers["X-Content-Type-Options"] = "nosniff"
         r.headers["Permissions-Policy"] = "microphone=(self), camera=(), geolocation=()"
-        r.headers.setdefault("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'")
+        r.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; "
+            "font-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+            "script-src 'self' 'unsafe-inline' blob:; worker-src 'self' blob:",
+        )
         return r
 
     LOGIN = ("<!doctype html><html lang=it><meta charset=utf-8>"
@@ -209,11 +248,40 @@ def crea_app(cfg, ws, chiave, client, limiter, token):
              "<input type=password name=token placeholder='Token' autocomplete=current-password autofocus aria-label=Token>"
              "<button>Entra</button><div class=e>{msg}</div></form>")
 
+    def _ui_dist() -> Path:
+        return BASE / "ui" / "dist"
+
     @app.get("/")
     def home():
+        dist_index = _ui_dist() / "index.html"
+        direct_local = (
+            not request.headers.get("X-Forwarded-For")
+            and not request.headers.get("Tailscale-User-Login")
+            and request.remote_addr in ("127.0.0.1", "::1", None)
+        )
+        if dist_index.is_file():
+            if not autenticato():
+                if direct_local and not bool((runtime["cfg"].get("ui") or {}).get("onboarding_completed")):
+                    resp = make_response(Response(dist_index.read_text(encoding="utf-8"), mimetype="text/html"))
+                    return imposta_cookie(resp, nuovo_sid())
+                return LOGIN.replace("{msg}", "")
+            return Response(dist_index.read_text(encoding="utf-8"), mimetype="text/html")
         if not autenticato():
             return LOGIN.replace("{msg}", "")
         return Response((BASE / "pagina.html").read_text(encoding="utf-8"), mimetype="text/html")
+
+    @app.get("/legacy")
+    def home_legacy():
+        if not autenticato():
+            return LOGIN.replace("{msg}", "")
+        return Response((BASE / "pagina.html").read_text(encoding="utf-8"), mimetype="text/html")
+
+    @app.get("/assets/<path:filename>")
+    def ui_assets(filename):
+        assets_dir = _ui_dist() / "assets"
+        if not assets_dir.is_dir():
+            return jsonify(errore="non trovato"), 404
+        return send_from_directory(assets_dir, filename)
 
     @app.get("/entra")
     def entra():
@@ -454,7 +522,7 @@ def crea_app(cfg, ws, chiave, client, limiter, token):
             return jsonify(errore="Agenti bloccati"), 423
         dati = request.get_data(cache=False)
         try:
-            testo = voce.trascrivi(client, cfg, limiter, dati)
+            testo = voce.trascrivi(runtime["client"], runtime["cfg"], limiter, dati)
         except voce.ErroreVoce as e:
             return jsonify(errore=str(e)), 422
         audit.registra("utente", "voce", {"byte": len(dati)}, "trascritto")
@@ -555,8 +623,8 @@ def crea_app(cfg, ws, chiave, client, limiter, token):
                 run.sessione = Sessione(BASE / "sessions", [chiave, tools.brave_key()], sid)
             except ValueError as e:
                 return jsonify(errore=str(e)), 422
-            run.ctx = tools.Context(cfg, wsel, lambda t, r=run: conferma_web(r, t), client, limiter,
-                                    nome=run.nome, log=run.add, stop=run.stop, redact=[chiave, tools.brave_key()], modo=modo)
+            run.ctx = tools.Context(runtime["cfg"], wsel, lambda t, r=run: conferma_web(r, t), runtime["client"], limiter,
+                                    nome=run.nome, log=run.add, stop=run.stop, redact=[runtime["chiave"], tools.brave_key()], modo=modo)
             RUNS[run.id] = run
             avvia(run, obiettivo, allegati_ric)
         return jsonify(id=run.id)
@@ -606,6 +674,18 @@ def crea_app(cfg, ws, chiave, client, limiter, token):
             run.stop.set()
         return jsonify(ok=True)
 
+    v2_state.update({
+        "limiter": limiter,
+        "runs": RUNS,
+        "lock": L,
+        "autenticato": autenticato,
+        "protetto": protetto,
+        "cartella_ws": cartella_ws,
+        "descrivi": descrivi,
+        "reload_runtime": reload_runtime,
+    })
+    harness_api.register_harness_v2(app, v2_state)
+
     return app
 
 
@@ -619,17 +699,13 @@ def ip_lan():
 
 
 def trova_browser():
-    for n in ("brave-browser", "google-chrome", "chromium", "chromium-browser", "microsoft-edge"):
-        if shutil.which(n):
-            return shutil.which(n)
-    return None
+    return pal.find_chromium_browser()
 
 
 def avvisa(msg):
     """Errore visibile anche quando l'app parte dal menu (senza terminale)."""
     print(msg, file=sys.stderr)
-    if shutil.which("notify-send"):
-        subprocess.run(["notify-send", "Gemini Agent", str(msg)[:400]])
+    pal.send_notification("Gemini Agent", str(msg)[:400])
 
 
 def apri_finestra(cfg=None):
@@ -665,32 +741,65 @@ def installa_launcher():
 
 
 def installa_servizio():
-    """Servizio utente di systemd: l'app parte da sola all'accesso (senza finestra) e si riavvia se cade."""
-    py = BASE / ".venv" / "bin" / "python"
-    d = Path.home() / ".config/systemd/user"
-    d.mkdir(parents=True, exist_ok=True)
-    f = d / "gemini-agent.service"
-    f.write_text(f"[Unit]\nDescription=Gemini Agent (app locale)\nAfter=network-online.target\n\n[Service]\n"
-                 f"WorkingDirectory={BASE}\nExecStart={py} {BASE / 'web.py'}\nRestart=on-failure\nRestartSec=5\n"
-                 f"Environment=PATH={Path.home() / '.local/bin'}:/usr/local/bin:/usr/bin:/bin\n"
-                 f"Environment=DISPLAY=:0\nEnvironment=XAUTHORITY={Path.home() / '.Xauthority'}\n\n"
-                 f"[Install]\nWantedBy=default.target\n", encoding="utf-8")
-    for cmd in (["systemctl", "--user", "daemon-reload"], ["systemctl", "--user", "enable", "--now", "gemini-agent.service"]):
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        print(" ".join(cmd), "->", "ok" if r.returncode == 0 else r.stderr.strip())
-    r = subprocess.run(["loginctl", "enable-linger", os.environ.get("USER", "")], capture_output=True, text=True)
-    print("avvio anche senza login (linger):", "ok" if r.returncode == 0 else "non attivato (" + r.stderr.strip()[:80] + ")")
-    print(f"Creato {f}. Stato: systemctl --user status gemini-agent")
+    """Servizio utente cross-platform: systemd (Linux), launchd (macOS), Task Scheduler (Windows)."""
+    py = BASE / ".venv" / ("Scripts" if pal.os_family() == "windows" else "bin") / ("python.exe" if pal.os_family() == "windows" else "python")
+    ok, msg = pal.install_autostart_service(BASE, py if py.exists() else Path(sys.executable))
+    print(("OK: " if ok else "Errore: ") + msg)
+
+
+def _carica_o_crea_web_token(cfg: dict, vault: pal.SecretVaultAdapter) -> str:
+    nome = cfg["web"]["token_secret"]
+    val = vault.get(nome, cfg)
+    if val and len(val) >= 16:
+        return val
+    # First-run cross-platform fallback: generate high-entropy token and store in OS Keyring or 0600 local file
+    tok_file = audit.DATI / "web.token"
+    if tok_file.is_file():
+        saved = tok_file.read_text(encoding="utf-8").strip()
+        if len(saved) >= 16:
+            return saved
+    generated = secrets.token_urlsafe(24)
+    ok, _ = vault.set(nome, generated, backend="keyring")
+    if not ok:
+        audit.DATI.mkdir(parents=True, exist_ok=True)
+        tok_file.write_text(generated, encoding="utf-8")
+        try:
+            tok_file.chmod(0o600)
+        except OSError:
+            pass
+    return generated
+
+
+def _prepara_web(workspace_arg=None):
+    """Bootstrap web server cross-platform: works both with configured secrets and in first-run onboarding mode."""
+    cfg = json.loads((BASE / "config.json").read_text(encoding="utf-8"))
+    ws = Path(workspace_arg or cfg["workspace"]).expanduser()
+    ws = ws if ws.is_absolute() else BASE / ws
+    ws.mkdir(parents=True, exist_ok=True)
+    vault = pal.SecretVaultAdapter(cfg)
+    gem_name = (cfg.get("infisical") or {}).get("gemini_secret", "GEMINI_API_KEY")
+    chiave = vault.get(gem_name, cfg) or ""
+    client = None
+    if chiave:
+        from google import genai
+        client = genai.Client(api_key=chiave)
+    brave = vault.get(cfg.get("brave_secret", "BRAVE_API_KEY"), cfg)
+    if brave:
+        tools._BRAVE_KEY = brave
+    llm.carica_provider(cfg)
+    token = _carica_o_crea_web_token(cfg, vault)
+    return cfg, ws, chiave, client, RateLimiter(cfg["requests_per_minute"]), token
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--workspace")
     ap.add_argument("--host", help="default: config.json (0.0.0.0 = visibile sulla LAN; 127.0.0.1 = solo questo PC)")
+    ap.add_argument("--port", type=int, help="porta HTTP locale (default: config.json)")
     ap.add_argument("--finestra", action="store_true", help="apre l'app in una finestra propria (come un'app desktop)")
     ap.add_argument("--installa", action="store_true", help="crea la voce nel menu delle applicazioni")
     ap.add_argument("--apri", action="store_true", help="apre la finestra dell'app collegata al servizio gia' acceso")
-    ap.add_argument("--servizio", action="store_true", help="installa l'avvio automatico (servizio utente systemd)")
+    ap.add_argument("--servizio", action="store_true", help="installa l'avvio automatico (systemd / launchd / Task Scheduler)")
     a = ap.parse_args()
     if a.installa:
         return installa_launcher()
@@ -699,22 +808,16 @@ def main():
     if a.apri:
         return apri_finestra()
     try:
-        cfg, ws, chiave, client, limiter = prepara(a.workspace)
-        try:
-            token = get_secret(cfg["web"]["token_secret"], cfg)   # anche il token viene da Infisical
-        except SecretError as e:
-            sys.exit(f"{e}\nCrea in Infisical il segreto '{cfg['web']['token_secret']}' (stringa casuale lunga).")
-        if len(token) < 16:
-            sys.exit("Il token web deve avere almeno 16 caratteri.")
+        cfg, ws, chiave, client, limiter, token = _prepara_web(a.workspace)
     except SystemExit as e:
         if a.finestra:
             avvisa(e.code)
         raise
     app = crea_app(cfg, ws, chiave, client, limiter, token)
-    host, port = a.host or cfg["web"]["host"], cfg["web"]["port"]
+    host, port = a.host or cfg["web"]["host"], a.port or cfg["web"]["port"]
     print(f"Workspace: {ws}\nAscolto su http://{host}:{port}"
           + ("  (solo questo PC: per il telefono vedi 'Accesso da fuori' nel README)" if host in ("127.0.0.1", "localhost") else
-             "\n!! ATTENZIONE: visibile su tutta la rete locale, in HTTP in chiaro"))
+             "\n!! ATTENZIONE: visibile su tutta la rete locale, in HTTP in chiaro"), flush=True)
     if not a.finestra:
         return app.run(host=host, port=port, threaded=True, use_reloader=False)
     from werkzeug.serving import make_server
@@ -725,11 +828,11 @@ def main():
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     browser = trova_browser()
     if not browser:
-        return avvisa("Nessun browser basato su Chromium trovato (Brave, Chrome, Chromium).")
-    profilo = Path.home() / ".local/share/gemini-agent/profilo"   # profilo separato: non tocca il tuo browser
+        return avvisa("Nessun browser basato su Chromium trovato (Brave, Chrome, Chromium, Edge).")
+    profilo = pal.data_dir() / "profilo"
     url = f"http://127.0.0.1:{port}/entra?c={nuovo_nonce()}"
     p = subprocess.Popen([browser, f"--app={url}", f"--user-data-dir={profilo}", "--no-first-run",
-                          "--no-default-browser-check", "--class=gemini-agent", "--window-size=460,860"])
+                          "--no-default-browser-check", "--class=gemini-agent", "--window-size=1280,860"])
     p.wait()          # chiudendo la finestra l'app si ferma
     srv.shutdown()
 
